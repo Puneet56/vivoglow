@@ -9,6 +9,8 @@ LampArray controller, vendor `0B05` product `5570`).
 - **Localhost-only** web UI at `http://keyboard.lan` (no network exposure)
 - Plays nicely with Hyprland / Omarchy as a floating PWA
 
+![vivoglow web UI in Rainbow mode](assets/screenshot.png)
+
 ## Why this exists
 
 ASUS Vivobook keyboards use the HID **LampArray** protocol (Windows Dynamic
