@@ -1,0 +1,734 @@
+#!/usr/bin/env python3
+"""Local web UI for ASUS Vivobook RGB keyboard.
+
+Talks HID LampArray directly to the keyboard (vendor 0B05, product 5570) so
+animated effects (rainbow, breathe) work without subprocess overhead.
+"""
+
+from __future__ import annotations
+
+import array
+import colorsys
+import fcntl
+import glob
+import http.server
+import json
+import math
+import os
+import re
+import struct
+import sys
+import threading
+import time
+from pathlib import Path
+
+HOST = os.environ.get("VRGB_WEB_HOST", "127.0.0.1")
+PORT = int(os.environ.get("VRGB_WEB_PORT", "80"))
+
+_CFG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "vrgb"
+STATE_FILE = Path(os.environ.get("VRGB_STATE_FILE", _CFG_DIR / "state.json"))
+COLOR_FILE = Path(os.environ.get("VRGB_COLOR_FILE", _CFG_DIR / "color"))
+
+VENDOR_ID = os.environ.get("VRGB_VENDOR_ID", "0B05")
+PRODUCT_ID = os.environ.get("VRGB_PRODUCT_ID", "5570")
+
+HEX_RE = re.compile(r"^[0-9a-fA-F]{6}$")
+VALID_EFFECTS = {"solid", "rainbow", "breathe", "off"}
+
+PRESETS = [
+    ("Cyan",    "00ffff"),
+    ("Mint",    "00ff88"),
+    ("Green",   "00ff00"),
+    ("Lime",    "aaff00"),
+    ("Yellow",  "ffff00"),
+    ("Orange",  "ff5500"),
+    ("Red",     "ff0033"),
+    ("Pink",    "ff0088"),
+    ("Magenta", "ff00ff"),
+    ("Purple",  "5500ff"),
+    ("Blue",    "0044ff"),
+    ("Warm",    "ff8833"),
+]
+
+
+# ── HID LampArray plumbing ────────────────────────────────────────────────────
+
+def _IOWR(type_char: str, nr: int, size: int) -> int:
+    return 0xC0000000 | (size << 16) | (ord(type_char) << 8) | nr
+
+
+def _find_hidraw() -> str | None:
+    for uevent_path in glob.glob("/sys/class/hidraw/hidraw*/device/uevent"):
+        try:
+            with open(uevent_path) as f:
+                if f"0000{VENDOR_ID}:0000{PRODUCT_ID}" in f.read().upper():
+                    name = uevent_path.split("/")[4]
+                    return f"/dev/{name}"
+        except OSError:
+            continue
+    return None
+
+
+class Keyboard:
+    def __init__(self) -> None:
+        path = _find_hidraw()
+        if not path:
+            raise RuntimeError(f"No hidraw device matching {VENDOR_ID}:{PRODUCT_ID}")
+        self.path = path
+        self.fd = os.open(path, os.O_RDWR)
+        report = self._get_feature(0x41, 23)
+        self.lamp_count = struct.unpack_from("<H", report, 1)[0] or 1
+        self._send_lock = threading.Lock()
+
+    def _get_feature(self, report_id: int, size: int) -> array.array:
+        buf = array.array("B", [report_id] + [0] * (size - 1))
+        fcntl.ioctl(self.fd, _IOWR("H", 0x07, size), buf)
+        return buf
+
+    def _set_feature(self, data: list[int]) -> None:
+        with self._send_lock:
+            buf = array.array("B", data)
+            fcntl.ioctl(self.fd, _IOWR("H", 0x06, len(data)), buf)
+
+    def set_color(self, r: int, g: int, b: int, intensity: int = 255) -> None:
+        self._set_feature([0x46, 0])
+        data = [0x45, 0x01]
+        data += list(struct.pack("<H", 0))
+        data += list(struct.pack("<H", self.lamp_count - 1))
+        data += [r & 0xFF, g & 0xFF, b & 0xFF, intensity & 0xFF]
+        self._set_feature(data)
+
+    def set_hex(self, h: str) -> None:
+        self.set_color(int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+
+    def off(self) -> None:
+        self.set_color(0, 0, 0, 0)
+
+    def close(self) -> None:
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+
+
+# ── Animation engine ──────────────────────────────────────────────────────────
+
+class Engine:
+    """Owns the keyboard and one active animation thread."""
+
+    def __init__(self, kb: Keyboard) -> None:
+        self.kb = kb
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+
+    def _halt(self) -> None:
+        if self._thread and self._thread.is_alive():
+            self._stop.set()
+            self._thread.join(timeout=2)
+        self._thread = None
+        self._stop = threading.Event()
+
+    def apply(self, effect: str, color: str, speed: float) -> None:
+        with self._lock:
+            self._halt()
+            if effect == "off":
+                self.kb.off()
+            elif effect == "solid":
+                self.kb.set_hex(color)
+            elif effect == "rainbow":
+                self._start(self._rainbow_loop, speed)
+            elif effect == "breathe":
+                self._start(self._breathe_loop, color, speed)
+
+    def _start(self, target, *args) -> None:
+        self._stop.clear()
+        self._thread = threading.Thread(target=target, args=args, daemon=True)
+        self._thread.start()
+
+    def _rainbow_loop(self, speed: float) -> None:
+        hue = 0.0
+        step = max(0.0005, 0.005 * speed)
+        while not self._stop.is_set():
+            r, g, b = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
+            try:
+                self.kb.set_color(int(r * 255), int(g * 255), int(b * 255))
+            except OSError:
+                break
+            hue = (hue + step) % 1.0
+            self._stop.wait(0.05)
+
+    def _breathe_loop(self, color: str, speed: float) -> None:
+        br = int(color[0:2], 16)
+        bg = int(color[2:4], 16)
+        bb = int(color[4:6], 16)
+        t = 0.0
+        rate = max(0.02, 0.08 * speed)
+        while not self._stop.is_set():
+            phase = (math.sin(t) + 1) / 2
+            level = 0.1 + 0.9 * phase
+            try:
+                self.kb.set_color(int(br * level), int(bg * level), int(bb * level))
+            except OSError:
+                break
+            t += rate
+            self._stop.wait(0.05)
+
+
+# ── State ─────────────────────────────────────────────────────────────────────
+
+DEFAULT_STATE = {"effect": "solid", "color": "00ffff", "speed": 1.0}
+
+
+def load_state() -> dict:
+    try:
+        s = json.loads(STATE_FILE.read_text())
+        effect = s.get("effect", "solid")
+        color = str(s.get("color", "00ffff")).lower().lstrip("#")
+        speed = float(s.get("speed", 1.0))
+        if effect not in VALID_EFFECTS:
+            effect = "solid"
+        if not HEX_RE.match(color):
+            color = "00ffff"
+        speed = max(0.1, min(5.0, speed))
+        return {"effect": effect, "color": color, "speed": speed}
+    except (OSError, ValueError, json.JSONDecodeError):
+        return dict(DEFAULT_STATE)
+
+
+def save_state(state: dict) -> None:
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text(json.dumps(state, indent=2) + "\n")
+    try:
+        COLOR_FILE.write_text(state["color"] + "\n")
+    except OSError:
+        pass
+
+
+# ── HTTP server ───────────────────────────────────────────────────────────────
+
+INDEX_HTML = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Keyboard Color</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0a0a0c;
+    --panel: #131318;
+    --panel-2: #1c1c24;
+    --border: #26262f;
+    --text: #ececf1;
+    --muted: #8a8a98;
+    --accent: #00e0ff;
+    --accent-2: #6a40ff;
+    --radius: 14px;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    font-family: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    background:
+      radial-gradient(ellipse at 20% -10%, rgba(106,64,255,0.18), transparent 50%),
+      radial-gradient(ellipse at 100% 110%, rgba(0,224,255,0.14), transparent 50%),
+      var(--bg);
+    color: var(--text);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    padding: 1.5rem;
+    display: grid;
+    place-items: center;
+  }
+  main {
+    width: 100%;
+    max-width: 520px;
+    background: linear-gradient(180deg, var(--panel), #0f0f14);
+    border: 1px solid var(--border);
+    border-radius: 20px;
+    padding: 1.5rem;
+    box-shadow:
+      0 30px 60px rgba(0,0,0,0.55),
+      inset 0 1px 0 rgba(255,255,255,0.04);
+  }
+  header {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    margin-bottom: 1.25rem;
+  }
+  h1 {
+    margin: 0;
+    font-size: 1.1rem;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+  }
+  .sub {
+    color: var(--muted);
+    font-size: 0.78rem;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Effect segmented control */
+  .segments {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 4px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 4px;
+    margin-bottom: 1.25rem;
+  }
+  .seg {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    height: 40px;
+    border-radius: 9px;
+    cursor: pointer;
+    font: 500 0.88rem/1 inherit;
+    letter-spacing: 0.01em;
+    transition: background 160ms, color 160ms, transform 80ms;
+  }
+  .seg:hover { color: var(--text); }
+  .seg.active {
+    background: linear-gradient(180deg, #2a2a36, #1f1f28);
+    color: var(--text);
+    box-shadow: inset 0 0 0 1px rgba(255,255,255,0.06), 0 2px 8px rgba(0,0,0,0.4);
+  }
+  .seg:active { transform: scale(0.98); }
+
+  /* Swatch with animated halo */
+  .swatch-wrap {
+    position: relative;
+    margin-bottom: 1.25rem;
+  }
+  .swatch {
+    width: 100%;
+    height: 140px;
+    border-radius: var(--radius);
+    background: #00ffff;
+    transition: background 260ms ease;
+    box-shadow:
+      inset 0 0 0 1px rgba(255,255,255,0.06),
+      inset 0 -30px 60px rgba(0,0,0,0.18);
+    position: relative;
+    overflow: hidden;
+  }
+  .swatch.rainbow {
+    background: linear-gradient(90deg, #ff0000, #ffaa00, #ffff00, #00ff00, #00ffff, #0044ff, #aa00ff, #ff0088, #ff0000);
+    background-size: 200% 100%;
+    animation: rainbowSlide 6s linear infinite;
+  }
+  .swatch.breathing {
+    animation: breathe 3s ease-in-out infinite;
+  }
+  .swatch.off {
+    background: #000 !important;
+  }
+  @keyframes rainbowSlide { 0% { background-position: 0 0; } 100% { background-position: -200% 0; } }
+  @keyframes breathe { 0%,100% { opacity: 0.4; } 50% { opacity: 1; } }
+
+  /* Color row */
+  .controls { display: flex; gap: 8px; align-items: center; margin-bottom: 1rem; }
+  input[type=color] {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 56px;
+    height: 44px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--panel-2);
+    padding: 4px;
+    cursor: pointer;
+  }
+  input[type=color]::-webkit-color-swatch-wrapper { padding: 0; }
+  input[type=color]::-webkit-color-swatch { border: none; border-radius: 6px; }
+  .hex-wrap {
+    flex: 1;
+    position: relative;
+  }
+  .hex-wrap::before {
+    content: "#";
+    position: absolute;
+    left: 12px;
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--muted);
+    font-family: ui-monospace, "JetBrains Mono", monospace;
+    pointer-events: none;
+  }
+  input[type=text] {
+    width: 100%;
+    height: 44px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 0 12px 0 24px;
+    color: var(--text);
+    font: 500 0.95rem/1 ui-monospace, "JetBrains Mono", monospace;
+    letter-spacing: 0.02em;
+    text-transform: lowercase;
+  }
+  input[type=text]:focus { outline: none; border-color: rgba(255,255,255,0.15); }
+
+  /* Speed slider */
+  .slider-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 1rem;
+    padding: 12px 14px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+  }
+  .slider-row label {
+    color: var(--muted);
+    font-size: 0.82rem;
+    width: 50px;
+  }
+  .slider-row .val {
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+    font-size: 0.82rem;
+    width: 36px;
+    text-align: right;
+  }
+  input[type=range] {
+    flex: 1;
+    appearance: none;
+    -webkit-appearance: none;
+    height: 4px;
+    background: linear-gradient(90deg, var(--accent), var(--accent-2));
+    border-radius: 4px;
+    outline: none;
+  }
+  input[type=range]::-webkit-slider-thumb {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: white;
+    cursor: pointer;
+    box-shadow: 0 2px 6px rgba(0,0,0,0.5);
+  }
+  input[type=range]::-moz-range-thumb {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: white;
+    cursor: pointer;
+    border: 0;
+    box-shadow: 0 2px 6px rgba(0,0,0,0.5);
+  }
+
+  /* Presets */
+  .presets {
+    display: grid;
+    grid-template-columns: repeat(6, 1fr);
+    gap: 6px;
+    margin-bottom: 0.5rem;
+  }
+  .preset {
+    height: 38px;
+    border-radius: 8px;
+    border: 1px solid rgba(255,255,255,0.06);
+    cursor: pointer;
+    position: relative;
+    transition: transform 100ms, box-shadow 120ms;
+  }
+  .preset:hover { transform: translateY(-1px); box-shadow: 0 6px 12px rgba(0,0,0,0.4); }
+  .preset.active {
+    box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent);
+  }
+
+  /* Status */
+  .status {
+    margin-top: 1rem;
+    font-size: 0.78rem;
+    color: var(--muted);
+    min-height: 1.2em;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .status .dot {
+    width: 6px; height: 6px; border-radius: 50%;
+    background: var(--muted);
+    transition: background 200ms;
+  }
+  .status.ok .dot { background: #4ade80; box-shadow: 0 0 8px #4ade80; }
+  .status.err .dot { background: #f87171; }
+
+  /* Hidden state for conditional sections */
+  .hide { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Keyboard Color</h1>
+    <span class="sub" id="model">Vivobook RGB</span>
+  </header>
+
+  <div class="segments" id="segments">
+    <button class="seg" data-effect="solid">Solid</button>
+    <button class="seg" data-effect="rainbow">Rainbow</button>
+    <button class="seg" data-effect="breathe">Breathe</button>
+    <button class="seg" data-effect="off">Off</button>
+  </div>
+
+  <div class="swatch-wrap">
+    <div id="swatch" class="swatch"></div>
+  </div>
+
+  <div class="controls" id="colorControls">
+    <input type="color" id="picker" value="#00ffff">
+    <div class="hex-wrap">
+      <input type="text" id="hex" value="00ffff" maxlength="6" spellcheck="false" autocapitalize="off" autocomplete="off">
+    </div>
+  </div>
+
+  <div class="slider-row hide" id="speedRow">
+    <label>Speed</label>
+    <input type="range" id="speed" min="0.2" max="3" step="0.1" value="1">
+    <span class="val" id="speedVal">1.0×</span>
+  </div>
+
+  <div class="presets" id="presets"></div>
+
+  <div class="status" id="status"><span class="dot"></span><span id="statusText">Ready</span></div>
+</main>
+
+<script>
+const PRESETS = __PRESETS_JSON__;
+const $ = id => document.getElementById(id);
+const state = { effect: "solid", color: "00ffff", speed: 1.0 };
+
+const swatch = $("swatch");
+const picker = $("picker");
+const hex = $("hex");
+const speed = $("speed");
+const speedVal = $("speedVal");
+const speedRow = $("speedRow");
+const colorControls = $("colorControls");
+const statusEl = $("status");
+const statusText = $("statusText");
+const segs = document.querySelectorAll(".seg");
+
+function flash(msg, ok=true) {
+  statusText.textContent = msg;
+  statusEl.className = "status " + (ok ? "ok" : "err");
+  clearTimeout(flash._t);
+  flash._t = setTimeout(() => { statusEl.className = "status"; statusText.textContent = "Ready"; }, 2500);
+}
+
+function renderSwatch() {
+  swatch.classList.remove("rainbow", "breathing", "off");
+  if (state.effect === "rainbow") swatch.classList.add("rainbow");
+  else if (state.effect === "breathe") { swatch.classList.add("breathing"); swatch.style.background = "#" + state.color; }
+  else if (state.effect === "off") swatch.classList.add("off");
+  else swatch.style.background = "#" + state.color;
+}
+
+function renderSegments() {
+  segs.forEach(b => b.classList.toggle("active", b.dataset.effect === state.effect));
+}
+
+function renderControls() {
+  const needsColor = state.effect === "solid" || state.effect === "breathe";
+  const needsSpeed = state.effect === "rainbow" || state.effect === "breathe";
+  colorControls.classList.toggle("hide", !needsColor);
+  speedRow.classList.toggle("hide", !needsSpeed);
+  picker.value = "#" + state.color;
+  hex.value = state.color;
+  speed.value = state.speed;
+  speedVal.textContent = state.speed.toFixed(1) + "×";
+  document.querySelectorAll(".preset").forEach(p => {
+    p.classList.toggle("active", p.dataset.color === state.color && needsColor);
+  });
+}
+
+function renderAll() { renderSegments(); renderControls(); renderSwatch(); }
+
+async function apply(updates = {}) {
+  Object.assign(state, updates);
+  renderAll();
+  try {
+    const r = await fetch("/effect", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(state),
+    });
+    const j = await r.json();
+    if (!r.ok || !j.ok) throw new Error(j.error || "Request failed");
+    flash("Saved — persists across reboot");
+  } catch (e) {
+    flash(e.message, false);
+  }
+}
+
+segs.forEach(b => b.addEventListener("click", () => apply({ effect: b.dataset.effect })));
+
+picker.addEventListener("input", e => {
+  const c = e.target.value.replace("#", "");
+  state.color = c;
+  hex.value = c;
+  if (state.effect !== "off" && state.effect !== "rainbow") swatch.style.background = "#" + c;
+});
+picker.addEventListener("change", e => apply({ color: e.target.value.replace("#", "") }));
+
+hex.addEventListener("input", e => {
+  const c = e.target.value.trim().replace("#", "").toLowerCase();
+  if (/^[0-9a-f]{6}$/.test(c)) { picker.value = "#" + c; swatch.style.background = "#" + c; }
+});
+hex.addEventListener("change", e => {
+  const c = e.target.value.trim().replace("#", "").toLowerCase();
+  if (/^[0-9a-f]{6}$/.test(c)) apply({ color: c });
+});
+hex.addEventListener("keydown", e => { if (e.key === "Enter") e.target.blur(); });
+
+let speedTimer = null;
+speed.addEventListener("input", e => {
+  state.speed = parseFloat(e.target.value);
+  speedVal.textContent = state.speed.toFixed(1) + "×";
+  clearTimeout(speedTimer);
+  speedTimer = setTimeout(() => apply({}), 200);
+});
+
+const pres = $("presets");
+PRESETS.forEach(([name, c]) => {
+  const b = document.createElement("div");
+  b.className = "preset";
+  b.dataset.color = c;
+  b.style.background = "#" + c;
+  b.title = name;
+  b.addEventListener("click", () => {
+    const effect = (state.effect === "rainbow" || state.effect === "off") ? "solid" : state.effect;
+    apply({ effect, color: c });
+  });
+  pres.appendChild(b);
+});
+
+(async () => {
+  try {
+    const r = await fetch("/state");
+    const j = await r.json();
+    if (j.ok) Object.assign(state, { effect: j.effect, color: j.color, speed: j.speed });
+  } catch (e) {}
+  renderAll();
+})();
+</script>
+</body>
+</html>
+"""
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "vrgb-web/2.0"
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("[vrgb-web] " + fmt % args + "\n")
+
+    def _json(self, status: int, payload: dict) -> None:
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path in ("/", "/index.html"):
+            html = INDEX_HTML.replace("__PRESETS_JSON__", json.dumps(PRESETS))
+            body = html.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/state":
+            s = self.server.state  # type: ignore[attr-defined]
+            self._json(200, {"ok": True, **s})
+        else:
+            self._json(404, {"ok": False, "error": "not found"})
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or "0")
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            data = json.loads(raw or b"{}")
+        except json.JSONDecodeError:
+            self._json(400, {"ok": False, "error": "bad json"})
+            return
+
+        if self.path != "/effect":
+            self._json(404, {"ok": False, "error": "not found"})
+            return
+
+        cur = dict(self.server.state)  # type: ignore[attr-defined]
+        new = {
+            "effect": str(data.get("effect", cur["effect"])),
+            "color": str(data.get("color", cur["color"])).lower().lstrip("#"),
+            "speed": float(data.get("speed", cur["speed"])),
+        }
+        if new["effect"] not in VALID_EFFECTS:
+            self._json(400, {"ok": False, "error": "invalid effect"})
+            return
+        if not HEX_RE.match(new["color"]):
+            self._json(400, {"ok": False, "error": "color must be 6 hex chars"})
+            return
+        new["speed"] = max(0.1, min(5.0, new["speed"]))
+
+        try:
+            self.server.engine.apply(new["effect"], new["color"], new["speed"])  # type: ignore[attr-defined]
+        except Exception as e:
+            self._json(500, {"ok": False, "error": str(e)})
+            return
+
+        self.server.state = new  # type: ignore[attr-defined]
+        try:
+            save_state(new)
+        except OSError as e:
+            self._json(200, {"ok": True, "warning": f"state save failed: {e}", **new})
+            return
+        self._json(200, {"ok": True, **new})
+
+
+def main() -> None:
+    try:
+        kb = Keyboard()
+    except (RuntimeError, OSError, PermissionError) as e:
+        sys.stderr.write(f"[vrgb-web] cannot open keyboard: {e}\n")
+        sys.exit(1)
+
+    engine = Engine(kb)
+    state = load_state()
+    try:
+        engine.apply(state["effect"], state["color"], state["speed"])
+    except Exception as e:
+        sys.stderr.write(f"[vrgb-web] initial apply failed: {e}\n")
+
+    srv = http.server.ThreadingHTTPServer((HOST, PORT), Handler)
+    srv.state = state          # type: ignore[attr-defined]
+    srv.engine = engine        # type: ignore[attr-defined]
+    sys.stderr.write(f"[vrgb-web] listening on http://{HOST}:{PORT} (effect={state['effect']})\n")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        engine.apply("off", "000000", 1.0) if False else engine._halt()
+        kb.close()
+        srv.server_close()
+
+
+if __name__ == "__main__":
+    main()
